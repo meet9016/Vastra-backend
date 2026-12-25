@@ -15,16 +15,213 @@ function csvCell(val) {
   return str;
 }
 
-function computeAverages({ totalMtr, avgTop, avgBottom, avgDupatta, customPcs }) {
+function buildColorMeterMap(colors) {
+  const map = new Map();
+  if (!Array.isArray(colors)) return map;
+  for (const c of colors) {
+    const name = String(c?.color_name || '').trim();
+    const mtr = Math.max(0, toNum(c?.meters));
+    if (!name || mtr <= 0) continue;
+    const key = name.toLowerCase();
+    const existing = map.get(key);
+    if (existing) {
+      existing.meters = round2(existing.meters + mtr);
+    } else {
+      map.set(key, { name, hex: String(c?.color_hex || '#64748b').trim(), meters: round2(mtr) });
+    }
+  }
+  return map;
+}
+
+function computeAverages({
+  totalMtr,
+  avgTop,
+  avgBottom,
+  avgDupatta,
+  customPcs,
+  customTopPcs = null,
+  customBottomPcs = null,
+  customDupattaPcs = null,
+  colors = [],
+  topColor = '',
+  bottomColor = '',
+  dupattaColor = '',
+}) {
   const mtr = Math.max(0, toNum(totalMtr));
   const top = Math.max(0, toNum(avgTop));
   const bottom = Math.max(0, toNum(avgBottom));
   const dupatta = Math.max(0, toNum(avgDupatta));
   const combined = round2(top + bottom + dupatta);
-  const estFullPcs = combined > 0 ? Math.floor(mtr / combined) : 0;
-  const estTopPcs = top > 0 ? Math.floor(mtr / top) : 0;
-  const estBottomPcs = bottom > 0 ? Math.floor(mtr / bottom) : 0;
-  const estDupattaPcs = dupatta > 0 ? Math.floor(mtr / dupatta) : 0;
+
+  const validParts = new Set(['top', 'bottom', 'dupatta']);
+  const validRows = Array.isArray(colors)
+    ? colors
+        .map((c, idx) => {
+          const name = String(c?.color_name || '').trim();
+          const meters = Math.max(0, toNum(c?.meters));
+          const parts = Array.isArray(c?.parts)
+            ? [...new Set(c.parts.map((p) => String(p || '').trim().toLowerCase()).filter((p) => validParts.has(p)))]
+            : [];
+          return { idx, name, key: name.toLowerCase(), meters: round2(meters), parts };
+        })
+        .filter((r) => r.name && r.meters > 0)
+    : [];
+
+  const hasRowParts = validRows.some((r) => r.parts.length > 0);
+
+  let estFullPcs = 0;
+  let estTopPcs = 0;
+  let estBottomPcs = 0;
+  let estDupattaPcs = 0;
+  let topMtr = mtr;
+  let bottomMtr = mtr;
+  let dupattaMtr = mtr;
+  let assignedMtr = 0;
+  let unassignedMtr = mtr;
+  let hasColorMapping = false;
+
+  if (hasRowParts) {
+    hasColorMapping = true;
+    // Map each part ('top' | 'bottom' | 'dupatta') to the color row index that owns it
+    const partToRow = { top: null, bottom: null, dupatta: null };
+    for (const r of validRows) {
+      for (const p of r.parts) {
+        partToRow[p] = r;
+      }
+    }
+
+    const assignedRowIds = new Set(
+      Object.values(partToRow)
+        .filter(Boolean)
+        .map((r) => r.idx)
+    );
+    for (const r of validRows) {
+      if (assignedRowIds.has(r.idx)) assignedMtr += r.meters;
+    }
+    assignedMtr = round2(assignedMtr);
+    unassignedMtr = round2(Math.max(0, mtr - assignedMtr));
+
+    const partDefs = [
+      { key: 'top', avg: top, row: partToRow.top },
+      { key: 'bottom', avg: bottom, row: partToRow.bottom },
+      { key: 'dupatta', avg: dupatta, row: partToRow.dupatta },
+    ];
+
+    const groups = new Map();
+    for (const p of partDefs) {
+      const poolMtr = p.row ? p.row.meters : unassignedMtr;
+      if (p.key === 'top') topMtr = poolMtr;
+      else if (p.key === 'bottom') bottomMtr = poolMtr;
+      else dupattaMtr = poolMtr;
+
+      if (p.avg > 0) {
+        const gKey = p.row ? `row:${p.row.idx}` : '__ALL__';
+        const g = groups.get(gKey) || { mtr: poolMtr, sumAvg: 0, members: [] };
+        g.sumAvg = round2(g.sumAvg + p.avg);
+        g.members.push(p.key);
+        groups.set(gKey, g);
+      }
+    }
+
+    if (groups.size > 0) {
+      let minSets = Infinity;
+      for (const g of groups.values()) {
+        const sets = g.sumAvg > 0 ? Math.floor(g.mtr / g.sumAvg) : 0;
+        for (const memberKey of g.members) {
+          if (memberKey === 'top') estTopPcs = sets;
+          else if (memberKey === 'bottom') estBottomPcs = sets;
+          else estDupattaPcs = sets;
+        }
+        if (sets < minSets) minSets = sets;
+      }
+      estFullPcs = Number.isFinite(minSets) ? minSets : 0;
+    }
+  } else {
+    // Legacy fallback: match by color name (top_color / bottom_color / dupatta_color)
+    const colorMap = buildColorMeterMap(colors);
+    const parts = [
+      { key: 'top', avg: top, rawColor: String(topColor || '').trim() },
+      { key: 'bottom', avg: bottom, rawColor: String(bottomColor || '').trim() },
+      { key: 'dupatta', avg: dupatta, rawColor: String(dupattaColor || '').trim() },
+    ].map((p) => {
+      const cKey = p.rawColor.toLowerCase();
+      const matched = cKey && colorMap.has(cKey) ? colorMap.get(cKey) : null;
+      return { ...p, colorKey: matched ? cKey : '', colorObj: matched };
+    });
+
+    const assignedColorKeys = new Set(parts.filter((p) => p.colorKey).map((p) => p.colorKey));
+    hasColorMapping = assignedColorKeys.size > 0;
+
+    if (!hasColorMapping) {
+      estFullPcs = combined > 0 ? Math.floor(mtr / combined) : 0;
+      estTopPcs = top > 0 ? Math.floor(mtr / top) : 0;
+      estBottomPcs = bottom > 0 ? Math.floor(mtr / bottom) : 0;
+      estDupattaPcs = dupatta > 0 ? Math.floor(mtr / dupatta) : 0;
+    } else {
+      for (const cKey of assignedColorKeys) {
+        assignedMtr += colorMap.get(cKey).meters;
+      }
+      assignedMtr = round2(assignedMtr);
+      unassignedMtr = round2(Math.max(0, mtr - assignedMtr));
+
+      const groups = new Map();
+      for (const p of parts) {
+        const poolMtr = p.colorKey ? p.colorObj.meters : unassignedMtr;
+        if (p.key === 'top') topMtr = poolMtr;
+        else if (p.key === 'bottom') bottomMtr = poolMtr;
+        else dupattaMtr = poolMtr;
+
+        if (p.avg > 0) {
+          const gKey = p.colorKey || '__ALL__';
+          const g = groups.get(gKey) || { mtr: poolMtr, sumAvg: 0, members: [] };
+          g.sumAvg = round2(g.sumAvg + p.avg);
+          g.members.push(p.key);
+          groups.set(gKey, g);
+        }
+      }
+
+      if (groups.size > 0) {
+        let minSets = Infinity;
+        for (const g of groups.values()) {
+          const sets = g.sumAvg > 0 ? Math.floor(g.mtr / g.sumAvg) : 0;
+          for (const memberKey of g.members) {
+            if (memberKey === 'top') estTopPcs = sets;
+            else if (memberKey === 'bottom') estBottomPcs = sets;
+            else estDupattaPcs = sets;
+          }
+          if (sets < minSets) minSets = sets;
+        }
+        estFullPcs = Number.isFinite(minSets) ? minSets : 0;
+      }
+    }
+  }
+
+  const autoFullPcs = estFullPcs;
+  const autoTopPcs = estTopPcs;
+  const autoBottomPcs = estBottomPcs;
+  const autoDupattaPcs = estDupattaPcs;
+
+  const parseOpt = (v) =>
+    v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) && Number(v) >= 0
+      ? Math.round(Number(v))
+      : null;
+  const cTop = parseOpt(customTopPcs);
+  const cBottom = parseOpt(customBottomPcs);
+  const cDupatta = parseOpt(customDupattaPcs);
+  const hasCustomPartPcs = cTop !== null || cBottom !== null || cDupatta !== null;
+
+  if (cTop !== null) estTopPcs = cTop;
+  if (cBottom !== null) estBottomPcs = cBottom;
+  if (cDupatta !== null) estDupattaPcs = cDupatta;
+
+  if (hasCustomPartPcs) {
+    const activePcs = [];
+    if (top > 0 || cTop !== null) activePcs.push(estTopPcs);
+    if (bottom > 0 || cBottom !== null) activePcs.push(estBottomPcs);
+    if (dupatta > 0 || cDupatta !== null) activePcs.push(estDupattaPcs);
+    if (activePcs.length > 0) estFullPcs = Math.min(...activePcs);
+  }
+
   const effectivePcs =
     customPcs !== null && customPcs !== undefined && customPcs !== '' && toNum(customPcs) > 0
       ? Math.round(toNum(customPcs))
@@ -35,6 +232,17 @@ function computeAverages({ totalMtr, avgTop, avgBottom, avgDupatta, customPcs })
     estTopPcs,
     estBottomPcs,
     estDupattaPcs,
+    autoFullPcs,
+    autoTopPcs,
+    autoBottomPcs,
+    autoDupattaPcs,
+    hasCustomPartPcs,
+    topMtr,
+    bottomMtr,
+    dupattaMtr,
+    assignedMtr,
+    unassignedMtr,
+    hasColorMapping,
     effectivePcs,
   };
 }

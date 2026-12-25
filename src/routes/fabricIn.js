@@ -86,14 +86,22 @@ async function resolveDesign(body, metrics, normalizedSizes) {
   return null;
 }
 
+const VALID_COLOR_PARTS = new Set(['top', 'bottom', 'dupatta']);
+
 function normalizeColors(colors) {
   if (!Array.isArray(colors)) return [];
   return colors
-    .map((c) => ({
-      color_name: String(c.color_name || '').trim(),
-      color_hex: String(c.color_hex || '#64748b').trim(),
-      meters: round2(Math.max(0, toNum(c.meters))),
-    }))
+    .map((c) => {
+      const parts = Array.isArray(c.parts)
+        ? [...new Set(c.parts.map((p) => String(p || '').trim().toLowerCase()).filter((p) => VALID_COLOR_PARTS.has(p)))]
+        : [];
+      return {
+        color_name: String(c.color_name || '').trim(),
+        color_hex: String(c.color_hex || '#64748b').trim(),
+        meters: round2(Math.max(0, toNum(c.meters))),
+        parts,
+      };
+    })
     .filter((c) => c.color_name && c.meters > 0);
 }
 
@@ -237,6 +245,19 @@ router.post(
     const avgTop = Math.max(0, toNum(body.avg_top));
     const avgBottom = Math.max(0, toNum(body.avg_bottom));
     const avgDupatta = Math.max(0, toNum(body.avg_dupatta));
+    if (avgTop > 10 || avgBottom > 10 || avgDupatta > 10) {
+      return res.status(400).json({ error: 'Average (TOP, Bottom, Dupatta) cannot exceed 10 MTR.' });
+    }
+    const topColor = String(body.top_color || '').trim();
+    const bottomColor = String(body.bottom_color || '').trim();
+    const dupattaColor = String(body.dupatta_color || '').trim();
+    const parseCustomPart = (v) =>
+      v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) && Number(v) >= 0
+        ? Math.round(toNum(v))
+        : null;
+    const customTopPcs = parseCustomPart(body.custom_top_pcs);
+    const customBottomPcs = parseCustomPart(body.custom_bottom_pcs);
+    const customDupattaPcs = parseCustomPart(body.custom_dupatta_pcs);
     const customPcs =
       body.custom_pcs !== null && body.custom_pcs !== undefined && body.custom_pcs !== ''
         ? Math.round(toNum(body.custom_pcs))
@@ -246,7 +267,20 @@ router.post(
     const innerRate = Math.max(0, toNum(body.inner_rate));
     const innerRateUnit = body.inner_rate_unit === 'PER_PCS' ? 'PER_PCS' : 'PER_MTR';
 
-    const metrics = computeAverages({ totalMtr, avgTop, avgBottom, avgDupatta, customPcs });
+    const metrics = computeAverages({
+      totalMtr,
+      avgTop,
+      avgBottom,
+      avgDupatta,
+      customPcs,
+      customTopPcs,
+      customBottomPcs,
+      customDupattaPcs,
+      colors,
+      topColor,
+      bottomColor,
+      dupattaColor,
+    });
     const normalizedSizes = normalizeSizeBreakdown(
       body.size_breakdown || { mode: 'ratio', ratios: { S: 1, M: 2, L: 2, XL: 1, XXL: 1 } },
       { totalMtr, totalPcs: metrics.effectivePcs, combinedAvg: metrics.combined }
@@ -286,8 +320,16 @@ router.post(
       avg_top: avgTop,
       avg_bottom: avgBottom,
       avg_dupatta: avgDupatta,
+      top_color: topColor,
+      bottom_color: bottomColor,
+      dupatta_color: dupattaColor,
       est_full_pcs: metrics.estFullPcs,
       est_top_pcs: metrics.estTopPcs,
+      est_bottom_pcs: metrics.estBottomPcs,
+      est_dupatta_pcs: metrics.estDupattaPcs,
+      custom_top_pcs: customTopPcs,
+      custom_bottom_pcs: customBottomPcs,
+      custom_dupatta_pcs: customDupattaPcs,
       custom_pcs: customPcs,
       colors,
       size_breakdown: normalizedSizes,
@@ -318,6 +360,25 @@ router.put(
     const avgTop = Math.max(0, toNum(body.avg_top, existing.avg_top));
     const avgBottom = Math.max(0, toNum(body.avg_bottom, existing.avg_bottom));
     const avgDupatta = Math.max(0, toNum(body.avg_dupatta, existing.avg_dupatta));
+    if (avgTop > 10 || avgBottom > 10 || avgDupatta > 10) {
+      return res.status(400).json({ error: 'Average (TOP, Bottom, Dupatta) cannot exceed 10 MTR.' });
+    }
+    const topColor = body.top_color !== undefined ? String(body.top_color || '').trim() : existing.top_color || '';
+    const bottomColor =
+      body.bottom_color !== undefined ? String(body.bottom_color || '').trim() : existing.bottom_color || '';
+    const dupattaColor =
+      body.dupatta_color !== undefined ? String(body.dupatta_color || '').trim() : existing.dupatta_color || '';
+    const parseOptPart = (v, fallback) =>
+      v === undefined
+        ? fallback
+        : v === null || v === ''
+          ? null
+          : Number.isFinite(Number(v)) && Number(v) >= 0
+            ? Math.round(toNum(v))
+            : null;
+    const customTopPcs = parseOptPart(body.custom_top_pcs, existing.custom_top_pcs ?? null);
+    const customBottomPcs = parseOptPart(body.custom_bottom_pcs, existing.custom_bottom_pcs ?? null);
+    const customDupattaPcs = parseOptPart(body.custom_dupatta_pcs, existing.custom_dupatta_pcs ?? null);
     const customPcs =
       body.custom_pcs === undefined
         ? existing.custom_pcs
@@ -330,7 +391,20 @@ router.put(
     const innerRateUnit =
       body.inner_rate_unit === 'PER_PCS' ? 'PER_PCS' : body.inner_rate_unit === 'PER_MTR' ? 'PER_MTR' : existing.inner_rate_unit;
 
-    const metrics = computeAverages({ totalMtr, avgTop, avgBottom, avgDupatta, customPcs });
+    const metrics = computeAverages({
+      totalMtr,
+      avgTop,
+      avgBottom,
+      avgDupatta,
+      customPcs,
+      customTopPcs,
+      customBottomPcs,
+      customDupattaPcs,
+      colors,
+      topColor,
+      bottomColor,
+      dupattaColor,
+    });
     const sizeInput = body.size_breakdown !== undefined ? body.size_breakdown : existing.size_breakdown;
     const normalizedSizes = normalizeSizeBreakdown(sizeInput, {
       totalMtr,
@@ -365,8 +439,16 @@ router.put(
     existing.avg_top = avgTop;
     existing.avg_bottom = avgBottom;
     existing.avg_dupatta = avgDupatta;
+    existing.top_color = topColor;
+    existing.bottom_color = bottomColor;
+    existing.dupatta_color = dupattaColor;
     existing.est_full_pcs = metrics.estFullPcs;
     existing.est_top_pcs = metrics.estTopPcs;
+    existing.est_bottom_pcs = metrics.estBottomPcs;
+    existing.est_dupatta_pcs = metrics.estDupattaPcs;
+    existing.custom_top_pcs = customTopPcs;
+    existing.custom_bottom_pcs = customBottomPcs;
+    existing.custom_dupatta_pcs = customDupattaPcs;
     existing.custom_pcs = customPcs;
     existing.colors = colors;
     existing.size_breakdown = normalizedSizes;
