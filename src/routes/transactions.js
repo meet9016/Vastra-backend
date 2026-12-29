@@ -26,6 +26,58 @@ async function formatTx(t, designMap, workerMap, stageMap) {
   };
 }
 
+function normId(v) {
+  return v ? v.toString() : null;
+}
+
+function unitText(rateUnit) {
+  return rateUnit === 'PER_MTR' ? 'MTR' : 'PCS';
+}
+
+async function getPoolSummary({ worker_id, design_id, stage_id, rate_unit }, excludeId = null) {
+  const query = {
+    tx_type: { $in: ['ISSUE', 'RECEIVE'] },
+    worker_id,
+    design_id: design_id || null,
+    stage_id: stage_id || null,
+    rate_unit,
+  };
+  if (excludeId) query._id = { $ne: excludeId };
+
+  const txs = await WorkTransaction.find(query).select('tx_type qty').lean();
+  let issued = 0;
+  let received = 0;
+  for (const t of txs) {
+    if (t.tx_type === 'ISSUE') issued += toNum(t.qty);
+    if (t.tx_type === 'RECEIVE') received += toNum(t.qty);
+  }
+  issued = round2(issued);
+  received = round2(received);
+  return {
+    issued,
+    received,
+    available: round2(Math.max(0, issued - received)),
+  };
+}
+
+function assertReceiveWithinIssued(data, pool) {
+  const unitLabel = unitText(data.rate_unit);
+  if (pool.issued <= 0) {
+    throw Object.assign(
+      new Error(`No work issued yet for this selection (0 ${unitLabel} issued). Cannot add Jama (Receive).`),
+      { status: 400 }
+    );
+  }
+  if (round2(data.qty) > pool.available) {
+    throw Object.assign(
+      new Error(
+        `Cannot receive ${round2(data.qty)} ${unitLabel}. Only ${pool.available} ${unitLabel} pending (Issued: ${pool.issued}, Already Jama: ${pool.received}).`
+      ),
+      { status: 400 }
+    );
+  }
+}
+
 function parseTxBody(body, existing = null) {
   const txType = String(body.tx_type || existing?.tx_type || 'ISSUE').toUpperCase();
   if (!['ISSUE', 'RECEIVE', 'PAYMENT'].includes(txType)) {
@@ -176,6 +228,10 @@ router.post(
   '/',
   asyncHandler(async (req, res) => {
     const data = parseTxBody(req.body || {});
+    if (data.tx_type === 'RECEIVE') {
+      const pool = await getPoolSummary(data);
+      assertReceiveWithinIssued(data, pool);
+    }
     const created = await WorkTransaction.create(data);
 
     if (data.design_id && data.tx_type === 'ISSUE') {
@@ -195,6 +251,28 @@ router.put(
     const existing = await WorkTransaction.findById(req.params.id);
     if (!existing) return res.status(404).json({ error: 'Transaction not found.' });
     const data = parseTxBody(req.body || {}, existing);
+
+    if (data.tx_type === 'RECEIVE') {
+      const pool = await getPoolSummary(data, existing._id);
+      assertReceiveWithinIssued(data, pool);
+    }
+
+    if (existing.tx_type === 'ISSUE') {
+      const oldPool = await getPoolSummary(existing, existing._id);
+      const samePool =
+        normId(existing.worker_id) === normId(data.worker_id) &&
+        normId(existing.design_id) === normId(data.design_id) &&
+        normId(existing.stage_id) === normId(data.stage_id) &&
+        existing.rate_unit === data.rate_unit;
+      const newIssuedInOldPool = round2(oldPool.issued + (data.tx_type === 'ISSUE' && samePool ? data.qty : 0));
+      if (newIssuedInOldPool < oldPool.received) {
+        const unitLabel = unitText(existing.rate_unit);
+        return res.status(400).json({
+          error: `Cannot reduce or move this Issue entry: ${oldPool.received} ${unitLabel} already received (Jama), only ${newIssuedInOldPool} ${unitLabel} would remain issued.`,
+        });
+      }
+    }
+
     Object.assign(existing, data);
     await existing.save();
     res.json(await formatTx(existing.toObject()));
@@ -204,8 +282,20 @@ router.put(
 router.delete(
   '/:id',
   asyncHandler(async (req, res) => {
-    const deleted = await WorkTransaction.findByIdAndDelete(req.params.id);
-    if (!deleted) return res.status(404).json({ error: 'Transaction not found.' });
+    const existing = await WorkTransaction.findById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Transaction not found.' });
+
+    if (existing.tx_type === 'ISSUE') {
+      const pool = await getPoolSummary(existing, existing._id);
+      if (pool.received > pool.issued) {
+        const unitLabel = unitText(existing.rate_unit);
+        return res.status(409).json({
+          error: `Cannot delete this Issue entry: ${pool.received} ${unitLabel} already received (Jama), only ${pool.issued} ${unitLabel} would remain issued. Delete or reduce Jama entries first.`,
+        });
+      }
+    }
+
+    await existing.deleteOne();
     res.json({ ok: true });
   })
 );
